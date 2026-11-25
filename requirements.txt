@@ -1,0 +1,7 @@
+# Thư viện cho Discord Voice Bot chạy trên Termux (Android 9)
+discord.py[voice]>=2.7.1,<2.8
+gTTS>=2.5.1
+edge-tts>=7.0.0
+certifi>=2024.0.0
+yt-dlp>=2025.1.0
+python-dotenv>=1.0.1

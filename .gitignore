@@ -1,0 +1,24 @@
+# File cấu hình chứa token bí mật và cấu hình kênh chạy thực tế theo server
+.env
+guild_settings.json
+
+# Thư mục tạm lưu file âm thanh
+temp_audio/
+*.mp3
+
+# Log files & tiến trình
+*.log
+*.log.*
+logs/
+bot.pid
+
+# Bản chụp cục bộ trong quá trình phát triển
+.superpowers/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+env/
+
