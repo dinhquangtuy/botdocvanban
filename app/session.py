@@ -79,7 +79,7 @@ class GuildVoiceSession(MusicPlayerMixin):
         if self._held_music_source is not None:
             self._held_music_source.end_tts_hold()
             self._held_music_source = None
-        vc = self.connection.connected_client()
+        vc = self.connection.connected_client() or self.guild.voice_client
         if (
             self.is_playing_music
             and self.is_music_paused
@@ -208,19 +208,24 @@ class GuildVoiceSession(MusicPlayerMixin):
             if not loop.is_closed():
                 loop.call_soon_threadsafe(finished.set)
 
-        audio = discord.FFmpegPCMAudio(audio_path, options="-vn -nostats -loglevel error -threads 1")
+        ffmpeg_options = "-vn -nostats -loglevel error -threads 1"
+        audio = discord.FFmpegPCMAudio(audio_path, options=ffmpeg_options)
         music = self.smart_source
         if music is not None and getattr(vc, "source", None) is music:
-            try:
-                if await music.inject_tts_stream(audio, on_finished):
+            injected = await music.inject_tts_stream(audio, on_finished)
+            if injected:
+                try:
                     if vc.is_paused():
                         vc.resume()
                     await asyncio.wait_for(finished.wait(), timeout=timeout)
-            except asyncio.TimeoutError:
-                logger.warning("[%s] Hết thời gian phát TTS chèn vào nhạc.", self.guild.name)
-            finally:
-                await music.remove_tts_stream(audio)
-            return
+                except asyncio.TimeoutError:
+                    logger.warning("[%s] Hết thời gian phát TTS chèn vào nhạc.", self.guild.name)
+                finally:
+                    await music.remove_tts_stream(audio)
+                return
+            if getattr(vc, "source", None) is music and (vc.is_playing() or vc.is_paused()):
+                vc.stop()
+            audio = discord.FFmpegPCMAudio(audio_path, options=ffmpeg_options)
 
         try:
             vc.play(audio, after=on_finished)

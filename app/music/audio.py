@@ -278,7 +278,16 @@ class SmartMusicAudioSource(discord.AudioSource):
 
     def stage_next(self, previous: dict, song: dict, source: BufferedMusicSource) -> bool:
         with self._lock:
-            if self._closed or self._ended or self._music_stopped or self._next is not None or self.active_song is not previous:
+            if (
+                self._closed
+                or self._ended
+                or self._music_stopped
+                or self._music_paused
+                or self._tts_holding
+                or self._tts_source is not None
+                or self._next is not None
+                or self.active_song is not previous
+            ):
                 return False
             self._next = song, source
             return True
@@ -420,6 +429,7 @@ class SmartMusicAudioSource(discord.AudioSource):
                             self.active_song, self._music_source = self._next
                             self._next = None
                             self._frames_played = 0
+                            self._had_tts_interrupt = False
                             self.last_frame_at = time.monotonic()
                             retired = (source, None)
                             advanced = True

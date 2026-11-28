@@ -369,12 +369,24 @@ class MusicPlayerMixin:
         buffered = None
         try:
             await self._prefetch_next_song(song)
-            if self.smart_source is not source or not song.get("stream_url"):
+            if (
+                self.smart_source is not source
+                or not song.get("stream_url")
+                or self.is_music_paused
+                or self._is_tts_active()
+            ):
                 return
             buffered = self._make_music_buffer(song["stream_url"])
             if not await asyncio.to_thread(buffered.wait_until_ready, SEEK_BUFFER_TIMEOUT):
                 return
-            if not self.music_queue or self.music_queue[0] is not song or self.is_looping or self._skip_music.is_set():
+            if (
+                not self.music_queue
+                or self.music_queue[0] is not song
+                or self.is_looping
+                or self.is_music_paused
+                or self._is_tts_active()
+                or self._skip_music.is_set()
+            ):
                 return
             buffered.volume = self.volume
             if source.stage_next(current, song, buffered):

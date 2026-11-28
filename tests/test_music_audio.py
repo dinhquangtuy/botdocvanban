@@ -323,3 +323,80 @@ class MusicAudioTests(unittest.TestCase):
             self.assertFalse(done2.is_set())
         finally:
             player2.cleanup()
+
+    def test_stage_next_rejects_during_tts_hold_active_tts_and_music_pause(self):
+        for _ in range(START_FRAMES):
+            self.decoder.frames.put(LOUD_STEREO_FRAME)
+        self.assertTrue(self.buffer.wait_until_ready(1.0))
+
+        song1 = {"title": "One"}
+        song2 = {"title": "Two"}
+        player = SmartMusicAudioSource(self.buffer, song=song1)
+        next_decoder = QueuedDecoder()
+        next_buffer = BufferedMusicSource(next_decoder, volume=1.0)
+
+        class SilentTTS:
+            def read(self):
+                return PCM_SILENCE
+
+            def cleanup(self):
+                pass
+
+        try:
+            self.assertTrue(player.begin_tts_hold())
+            self.assertFalse(player.stage_next(song1, song2, next_buffer))
+            self.assertIsNone(player._next)
+
+            self.assertTrue(asyncio.run(player.inject_tts_stream(SilentTTS(), lambda: None)))
+            player.end_tts_hold()
+            self.assertFalse(player.stage_next(song1, song2, next_buffer))
+            self.assertIsNone(player._next)
+
+            asyncio.run(player.remove_tts_stream(player._tts_source))
+            player.set_music_paused(True)
+            self.assertFalse(player.stage_next(song1, song2, next_buffer))
+            self.assertIsNone(player._next)
+
+            player.set_music_paused(False)
+            self.assertTrue(player.stage_next(song1, song2, next_buffer))
+            self.assertIsNotNone(player._next)
+        finally:
+            player.cleanup()
+            next_decoder.frames.put(b"")
+            self.assertTrue(next_decoder.closed.wait(timeout=2.0))
+
+    def test_seamless_advance_resets_had_tts_interrupt(self):
+        for _ in range(START_FRAMES):
+            self.decoder.frames.put(LOUD_STEREO_FRAME)
+        self.decoder.frames.put(b"")
+        self.assertTrue(self.buffer.wait_until_ready(1.0))
+
+        next_decoder = QueuedDecoder()
+        next_frame = struct.pack("<hh", 8000, -8000) * 960
+        for _ in range(START_FRAMES):
+            next_decoder.frames.put(next_frame)
+        next_buffer = BufferedMusicSource(next_decoder, volume=1.0)
+        self.assertTrue(next_buffer.wait_until_ready(1.0))
+
+        song1 = {"title": "One"}
+        song2 = {"title": "Two"}
+        player = SmartMusicAudioSource(self.buffer, song=song1)
+        try:
+            self.assertTrue(player.begin_tts_hold())
+            player.end_tts_hold()
+            self.assertTrue(player.had_tts_interrupt)
+
+            for _ in range(START_FRAMES):
+                self.assertNotEqual(player.read(), b"")
+            self.assertTrue(player.stage_next(song1, song2, next_buffer))
+
+            advanced_frame = player.read()
+            self.assertNotEqual(advanced_frame, b"")
+            self.assertIs(player.active_song, song2)
+            self.assertFalse(player.had_tts_interrupt)
+            self.assertAlmostEqual(player.current_seconds, 0.02)
+        finally:
+            player.cleanup()
+            next_decoder.frames.put(b"")
+            self.assertTrue(next_decoder.closed.wait(timeout=2.0))
+
