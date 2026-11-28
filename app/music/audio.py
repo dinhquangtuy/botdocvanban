@@ -103,18 +103,27 @@ class BufferedMusicSource(discord.AudioSource):
 
     def _apply_gain(self, frame: bytes) -> bytes:
         peak = audioop.max(frame, 2)
-        safe_gain = (MAX_PCM_PEAK - 1) / peak if peak else self.volume
-        start_gain = min(self._gain, safe_gain)
-        target = min(self.volume, safe_gain)
-        if abs(target - start_gain) < 0.005:
-            self._gain = target
-            return audioop.mul(frame, 2, target)
+        with self._condition:
+            volume = self.volume
+            safe_gain = (MAX_PCM_PEAK - 1) / peak if peak else volume
+            start_gain = min(self._gain, safe_gain)
+            target = min(volume, safe_gain)
+            if abs(target - start_gain) < 0.005:
+                self._gain = target
+                end_gain = target
+                ramping = False
+            else:
+                end_gain = start_gain + (target - start_gain) * 0.55
+                self._gain = end_gain
+                ramping = True
 
-        self._gain = start_gain + (target - start_gain) * 0.55
+        if not ramping:
+            return audioop.mul(frame, 2, end_gain)
+
         samples = array("h", frame)
         if sys.byteorder != "little":
             samples.byteswap()
-        step = (self._gain - start_gain) / (len(samples) // 2)
+        step = (end_gain - start_gain) / (len(samples) // 2)
         gain = start_gain
         for index in range(0, len(samples), 2):
             samples[index] = int(samples[index] * gain)
@@ -193,8 +202,15 @@ class SmartMusicAudioSource(discord.AudioSource):
         """Tạm dừng hoặc tiếp tục chỉ riêng luồng nhạc mà không chặn TTS."""
         music_source = None
         with self._lock:
+            was_paused = self._music_paused
             self._music_paused = bool(paused)
-            if not self._music_paused:
+            if (
+                was_paused
+                and not self._music_paused
+                and not self._closed
+                and not self._ended
+                and not self._music_stopped
+            ):
                 music_source = self._music_source
                 self.last_frame_at = time.monotonic()
         if music_source is not None:
@@ -224,11 +240,12 @@ class SmartMusicAudioSource(discord.AudioSource):
         held = 0.0
         music_source = None
         with self._lock:
-            if self._tts_holding and self._tts_hold_started_at is not None:
+            was_holding = self._tts_holding
+            if was_holding and self._tts_hold_started_at is not None:
                 held = max(0.0, time.monotonic() - self._tts_hold_started_at)
             self._tts_holding = False
             self._tts_hold_started_at = None
-            if not self._music_stopped and not self._closed and not self._ended:
+            if was_holding and not self._music_stopped and not self._closed and not self._ended:
                 music_source = self._music_source
         if music_source is not None:
             reset_fade = getattr(music_source, "reset_fade", None)
@@ -317,7 +334,11 @@ class SmartMusicAudioSource(discord.AudioSource):
 
     async def inject_tts_stream(self, tts_source: discord.AudioSource, done_callback) -> bool:
         with self._lock:
-            injected = not self._closed and not self._ended
+            injected = (
+                not self._closed
+                and not self._ended
+                and (not self._music_stopped or self._tts_holding or self._tts_source is not None)
+            )
             if injected:
                 retired = self._retire_locked(self._tts_source, self._tts_done_callback)
                 self._tts_source = tts_source
@@ -388,15 +409,20 @@ class SmartMusicAudioSource(discord.AudioSource):
                             or getattr(source, "_current_error", None)
                             or getattr(pcm_source, "_current_error", None)
                         )
-                        if self._current_error is not None or self._next is None:
+                        if self._tts_holding or self._tts_source is not None:
+                            self._music_source = None
+                            self._music_stopped = True
+                            retired = (source, None)
+                        elif self._current_error is not None or self._next is None:
                             self._ended = True
                             return b""
-                        self.active_song, self._music_source = self._next
-                        self._next = None
-                        self._frames_played = 0
-                        self.last_frame_at = time.monotonic()
-                        retired = (source, None)
-                        advanced = True
+                        else:
+                            self.active_song, self._music_source = self._next
+                            self._next = None
+                            self._frames_played = 0
+                            self.last_frame_at = time.monotonic()
+                            retired = (source, None)
+                            advanced = True
                     else:
                         retired = (source, self._tts_done_callback)
                         self._tts_source = None

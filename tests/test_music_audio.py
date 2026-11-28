@@ -201,3 +201,125 @@ class MusicAudioTests(unittest.TestCase):
             self.assertEqual(player.read(), b"")
         finally:
             player.cleanup()
+
+    def test_music_eof_during_in_flight_read_does_not_kill_active_tts_hold(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        class BlockingEOFSource:
+            def __init__(self):
+                self.closed = False
+
+            def read(self):
+                started.set()
+                if not release.wait(2.0):
+                    raise TimeoutError("blocked read timed out")
+                return b""
+
+            def cleanup(self):
+                self.closed = True
+
+        music = BlockingEOFSource()
+        player = SmartMusicAudioSource(music)
+        tts_frame = struct.pack("<hh", 5000, -5000) * 960
+        done = threading.Event()
+
+        class OneFrameTTS:
+            def __init__(self):
+                self.frames = iter([tts_frame])
+
+            def read(self):
+                return next(self.frames, b"")
+
+            def cleanup(self):
+                pass
+
+        result = []
+        read_thread = threading.Thread(target=lambda: result.append(player.read()))
+        try:
+            read_thread.start()
+            self.assertTrue(started.wait(1.0))
+            self.assertTrue(player.begin_tts_hold())
+            self.assertTrue(asyncio.run(player.inject_tts_stream(OneFrameTTS(), done.set)))
+
+            release.set()
+            read_thread.join(timeout=2.0)
+            self.assertFalse(read_thread.is_alive())
+            self.assertEqual(result, [tts_frame])
+            self.assertTrue(music.closed)
+
+            self.assertEqual(player.read(), PCM_SILENCE)
+            self.assertTrue(done.is_set())
+            player.end_tts_hold()
+            self.assertEqual(player.read(), b"")
+        finally:
+            release.set()
+            read_thread.join(timeout=1.0)
+            player.cleanup()
+
+    def test_idempotent_unpause_and_defensive_end_tts_hold_do_not_reset_fade(self):
+        for _ in range(START_FRAMES + 5):
+            self.decoder.frames.put(LOUD_STEREO_FRAME)
+        self.assertTrue(self.buffer.wait_until_ready(1.0))
+
+        player = SmartMusicAudioSource(self.buffer)
+        try:
+            for _ in range(START_FRAMES):
+                player.read()
+            self.assertGreater(self.buffer._gain, 0.5)
+
+            player.set_music_paused(False)
+            self.assertGreater(self.buffer._gain, 0.5)
+            self.assertNotEqual(struct.unpack_from("<hh", player.read()), (0, 0))
+
+            self.assertEqual(player.end_tts_hold(), 0.0)
+            self.assertGreater(self.buffer._gain, 0.5)
+            self.assertNotEqual(struct.unpack_from("<hh", player.read()), (0, 0))
+
+            # Chuyển từ paused=True -> False thì mới reset_fade
+            player.set_music_paused(True)
+            player.set_music_paused(False)
+            self.assertEqual(self.buffer._gain, 0.0)
+            self.assertEqual(struct.unpack_from("<hh", player.read()), (0, 0))
+        finally:
+            player.cleanup()
+
+    def test_inject_tts_stream_rejected_after_stop_music_only_before_next_read(self):
+        for _ in range(START_FRAMES):
+            self.decoder.frames.put(LOUD_STEREO_FRAME)
+        self.assertTrue(self.buffer.wait_until_ready(1.0))
+
+        class TrackedTTS:
+            def __init__(self):
+                self.closed = False
+
+            def read(self):
+                return b""
+
+            def cleanup(self):
+                self.closed = True
+
+        player = SmartMusicAudioSource(self.buffer)
+        try:
+            self.assertFalse(player.stop_music_only())
+            tts1 = TrackedTTS()
+            done1 = threading.Event()
+            self.assertFalse(asyncio.run(player.inject_tts_stream(tts1, done1.set)))
+            self.assertTrue(tts1.closed)
+            self.assertFalse(done1.is_set())
+            self.assertFalse(player.is_tts_active)
+        finally:
+            player.cleanup()
+
+        player2 = SmartMusicAudioSource(self.buffer)
+        try:
+            self.assertTrue(player2.begin_tts_hold())
+            self.assertTrue(player2.stop_music_only())
+            player2.end_tts_hold()
+            tts2 = TrackedTTS()
+            done2 = threading.Event()
+            self.assertFalse(asyncio.run(player2.inject_tts_stream(tts2, done2.set)))
+            self.assertTrue(tts2.closed)
+            self.assertFalse(done2.is_set())
+        finally:
+            player2.cleanup()
