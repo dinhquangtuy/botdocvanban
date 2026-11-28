@@ -7,9 +7,10 @@ from datetime import datetime
 import discord
 
 from app.config import Config, logger
+from app.music.audio import SmartMusicAudioSource
 from app.music.player import MusicPlayerMixin
 from app.responder import ensure_responder, resolve_member_voice_channel
-from app.tts import cleanup_audio_file, create_tts_audio
+from app.tts import TTS_CHUNK_MAX_CHARS, cleanup_audio_file, create_tts_audio, split_text_for_tts
 from app.voice.connection import GuildVoiceConnection, has_human_listeners, safe_ping_ms
 
 TTS_QUEUE_SIZE = 20
@@ -28,6 +29,7 @@ class GuildVoiceSession(MusicPlayerMixin):
         self._monitor_wakeup = asyncio.Event()
         self.last_active_time = time.monotonic()
         self._tts_busy = False
+        self._held_music_source: SmartMusicAudioSource | None = None
         self._is_closing = False
         self._init_music_state()
 
@@ -45,52 +47,156 @@ class GuildVoiceSession(MusicPlayerMixin):
         if self.worker_task is None or self.worker_task.done():
             self.worker_task = asyncio.create_task(self._playback_worker())
 
+    def _music_voice_channel(self) -> discord.VoiceChannel | discord.StageChannel | None:
+        if not self.is_playing_music or self._stop_music_requested:
+            return None
+        vc = self.connection.connected_client()
+        if vc is not None:
+            return vc.channel
+        return self.connection.requested_channel
+
+    def _is_tts_eligible(self, target) -> bool:
+        if not isinstance(target, (discord.VoiceChannel, discord.StageChannel)):
+            return False
+        if self.is_playing_music and not self._stop_music_requested:
+            if not self.is_music_paused and not self.tts_while_music:
+                return False
+            music_ch = self._music_voice_channel()
+            if music_ch is not None and target.id != music_ch.id:
+                return False
+        return True
+
+    def _acquire_tts_hold(self, vc: discord.VoiceClient) -> SmartMusicAudioSource | None:
+        music = self.smart_source
+        if music is not None and getattr(vc, "source", None) is music and music.begin_tts_hold():
+            if self._held_music_source is not None and self._held_music_source is not music:
+                self._held_music_source.end_tts_hold()
+            self._held_music_source = music
+            return music
+        return None
+
+    def _release_tts_hold(self) -> None:
+        if self._held_music_source is not None:
+            self._held_music_source.end_tts_hold()
+            self._held_music_source = None
+        vc = self.connection.connected_client()
+        if (
+            self.is_playing_music
+            and self.is_music_paused
+            and vc is not None
+            and getattr(vc, "source", None) is self.smart_source
+            and not vc.is_paused()
+        ):
+            vc.pause()
+
     async def _playback_worker(self):
         while not self._is_closing:
-            text, author, created_at = await self.queue.get()
+            first_item = await self.queue.get()
             self._tts_busy = True
+            self._tts_idle.clear()
             try:
-                await self._read_chat_message(text, author, created_at)
+                await self._drain_tts_burst(first_item)
             except Exception:
                 logger.exception("[%s] Lỗi khi đọc tin nhắn.", self.guild.name)
             finally:
+                self._release_tts_hold()
                 self._tts_busy = False
+                self._tts_idle.set()
+
+    async def _drain_tts_burst(self, first_item: tuple) -> None:
+        """Đọc liền mạch toàn bộ tin nhắn đang chờ trước khi nhả cổng giữ nhạc."""
+        item = first_item
+        while True:
+            try:
+                if not self._is_closing:
+                    text, author, created_at = item
+                    await self._read_chat_message(text, author, created_at)
+            except Exception:
+                logger.exception("[%s] Lỗi khi đọc tin nhắn.", self.guild.name)
+            finally:
                 self.queue.task_done()
 
-    async def _read_chat_message(self, text: str, author, created_at: float):
+            if self._is_closing:
+                return
+            try:
+                item = self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+
+    async def _read_chat_message(self, text: str, author, created_at: float) -> None:
         if time.monotonic() - created_at >= TTS_MAX_AGE:
-            return
-        if self.is_playing_music and not self.tts_while_music:
             return
 
         target = resolve_member_voice_channel(self.guild, author)
         if target is None and not Config.REQUIRE_USER_IN_VOICE:
             target = self._configured_voice_channel()
-        if not isinstance(target, (discord.VoiceChannel, discord.StageChannel)):
+        if not self._is_tts_eligible(target):
             return
 
         remaining_age = TTS_MAX_AGE - (time.monotonic() - created_at)
         if remaining_age <= 0:
             return
         vc = await self.connection.ensure(target, wait_recovery=min(5.0, remaining_age))
-        if vc is None or time.monotonic() - created_at >= TTS_MAX_AGE:
+        if vc is None or time.monotonic() - created_at >= TTS_MAX_AGE or not self._is_tts_eligible(target):
             return
 
-        audio_path, is_cached = await create_tts_audio(text)
-        if not audio_path:
+        chunks = split_text_for_tts(text, max_chars=TTS_CHUNK_MAX_CHARS)
+        if not chunks:
             return
 
+        audio_path: str | None = None
+        is_cached = False
+        next_task: asyncio.Task | None = None
         try:
-            vc = self.connection.connected_client()
-            if vc is None or vc.channel.id != target.id or time.monotonic() - created_at >= TTS_MAX_AGE:
-                return
-            if vc.is_paused() or (self.is_playing_music and not self.tts_while_music):
-                return
+            audio_path, is_cached = await create_tts_audio(chunks[0], already_cleaned=True)
+            for index, chunk in enumerate(chunks):
+                if self._is_closing or not self._is_tts_eligible(target):
+                    break
 
-            await self._play_tts_audio(vc, audio_path, timeout=max(30.0, len(text) * 0.4))
-            self.last_active_time = time.monotonic()
+                if not audio_path:
+                    if index + 1 < len(chunks):
+                        audio_path, is_cached = await create_tts_audio(chunks[index + 1], already_cleaned=True)
+                    continue
+
+                vc = self.connection.connected_client()
+                if vc is None or vc.channel.id != target.id:
+                    music_ch = self._music_voice_channel()
+                    if music_ch is not None and music_ch.id != target.id:
+                        break
+                    vc = await self.connection.ensure(target, wait_recovery=5.0)
+                if vc is None or vc.channel.id != target.id or not self._is_tts_eligible(target):
+                    break
+
+                if index + 1 < len(chunks):
+                    next_task = asyncio.create_task(
+                        create_tts_audio(chunks[index + 1], already_cleaned=True)
+                    )
+                try:
+                    self._acquire_tts_hold(vc)
+                    await self._play_tts_audio(vc, audio_path, timeout=max(30.0, len(chunk) * 0.5))
+                    self.last_active_time = time.monotonic()
+                finally:
+                    cleanup_audio_file(audio_path, is_cached)
+                    audio_path = None
+                    is_cached = False
+
+                if next_task is not None:
+                    if self._is_closing or not self._is_tts_eligible(target):
+                        break
+                    audio_path, is_cached = await next_task
+                    next_task = None
         finally:
-            cleanup_audio_file(audio_path, is_cached)
+            if not self._tts_busy:
+                self._release_tts_hold()
+            if audio_path:
+                cleanup_audio_file(audio_path, is_cached)
+            if next_task is not None:
+                if not next_task.done():
+                    next_task.cancel()
+                    await asyncio.gather(next_task, return_exceptions=True)
+                if next_task.done() and not next_task.cancelled() and next_task.exception() is None:
+                    prefetched_path, prefetched_cached = next_task.result()
+                    cleanup_audio_file(prefetched_path, prefetched_cached)
 
     async def _play_tts_audio(self, vc: discord.VoiceClient, audio_path: str, timeout: float):
         loop = asyncio.get_running_loop()
@@ -104,9 +210,11 @@ class GuildVoiceSession(MusicPlayerMixin):
 
         audio = discord.FFmpegPCMAudio(audio_path, options="-vn -nostats -loglevel error -threads 1")
         music = self.smart_source
-        if music is not None and vc.is_playing():
+        if music is not None and getattr(vc, "source", None) is music:
             try:
                 if await music.inject_tts_stream(audio, on_finished):
+                    if vc.is_paused():
+                        vc.resume()
                     await asyncio.wait_for(finished.wait(), timeout=timeout)
             except asyncio.TimeoutError:
                 logger.warning("[%s] Hết thời gian phát TTS chèn vào nhạc.", self.guild.name)
@@ -125,7 +233,7 @@ class GuildVoiceSession(MusicPlayerMixin):
         except asyncio.TimeoutError:
             logger.warning("[%s] Hết thời gian phát TTS.", self.guild.name)
         finally:
-            if not finished.is_set() and vc.source is audio:
+            if not finished.is_set() and getattr(vc, "source", None) is audio:
                 vc.stop()
 
     def build_voice_status_report(
