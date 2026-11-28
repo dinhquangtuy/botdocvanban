@@ -40,8 +40,7 @@ def build_player_embed(session: "GuildVoiceSession") -> discord.Embed:
     if duration > 0 and cur_sec > duration:
         cur_sec = float(duration)
 
-    vc = session.guild.voice_client
-    is_paused = bool(vc and vc.is_paused())
+    is_paused = session.is_music_paused
     state_icon = "⏸️" if is_paused else "▶️"
     t_bar = render_progress_bar(cur_sec, duration, length=15)
     v_bar = render_volume_bar(min(1.0, session.volume), length=8)
@@ -106,8 +105,7 @@ class MusicControlView(_ProtectedMusicView):
         self._sync_button_states()
 
     def _sync_button_states(self):
-        vc = self.session.guild.voice_client
-        is_paused = bool(vc and vc.is_paused())
+        is_paused = self.session.is_music_paused
         for child in self.children:
             cid = getattr(child, "custom_id", None)
             if cid == "btn_pause":
@@ -142,10 +140,7 @@ class MusicControlView(_ProtectedMusicView):
             await interaction.response.send_message("Không có bài hát nào đang phát.", ephemeral=True)
             return
 
-        if vc.is_paused():
-            vc.resume()
-        elif vc.is_playing():
-            vc.pause()
+        self.session.set_music_paused(not self.session.is_music_paused)
 
         await self._update(interaction)
 

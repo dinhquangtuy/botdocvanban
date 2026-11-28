@@ -146,6 +146,13 @@ def normalize_vietnamese_chat(text: str) -> str:
     return re.sub(r"[a-zA-ZÀ-ỹ0-9_]+", _replace_word, text)
 
 
+TTS_CHUNK_MAX_CHARS = 200
+
+_SENTENCE_END_RE = re.compile(r"[.!?;:…]+(?=\s|$)")
+_CLAUSE_BREAK_RE = re.compile(r"(?:,+|(?<=\s)[-—–])(?=\s)")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
 def clean_text_for_tts(raw_text: str) -> str:
     """Làm sạch URL, emoji Discord, mention và áp dụng giới hạn ký tự trước khi đọc."""
     if not raw_text:
@@ -158,6 +165,8 @@ def clean_text_for_tts(raw_text: str) -> str:
     if Config.ENABLE_TEENCODE_NORMALIZER:
         text = normalize_vietnamese_chat(text)
 
+    # Chuyển xuống dòng giữa các đoạn chưa kết thúc bằng dấu câu thành ngắt câu tự nhiên.
+    text = re.sub(r"(?<=[^\s.!?;:,…])\s*\r?\n+\s*(?=\S)", ". ", text)
     text = re.sub(r"\s+", " ", text).strip()
     if not any(c.isalnum() for c in text):
         return ""
@@ -166,3 +175,51 @@ def clean_text_for_tts(raw_text: str) -> str:
         text = text[: Config.MAX_MESSAGE_LENGTH] + "... và nội dung còn tiếp."
 
     return text
+
+
+def _find_last_boundary(pattern: re.Pattern[str], window: str, max_chars: int) -> int | None:
+    """Tìm vị trí kết thúc khớp cuối cùng sao cho đoạn cắt không vượt quá max_chars."""
+    best: int | None = None
+    for match in pattern.finditer(window):
+        if match.end() <= max_chars:
+            best = match.end()
+        else:
+            break
+    return best
+
+
+def split_text_for_tts(text: str, max_chars: int = TTS_CHUNK_MAX_CHARS) -> list[str]:
+    """Chia văn bản dài thành các đoạn <= max_chars, ưu tiên ngắt ở ranh giới câu và mệnh đề."""
+    if max_chars <= 0:
+        raise ValueError("max_chars phải lớn hơn 0")
+    if not text:
+        return []
+
+    remaining = text.strip()
+    if not remaining or not any(c.isalnum() for c in remaining):
+        return []
+
+    chunks: list[str] = []
+    while remaining:
+        if len(remaining) <= max_chars:
+            if any(c.isalnum() for c in remaining):
+                chunks.append(remaining)
+            break
+
+        search_window = remaining[: max_chars + 1]
+        split_idx = _find_last_boundary(_SENTENCE_END_RE, search_window, max_chars)
+        if split_idx is None:
+            split_idx = _find_last_boundary(_CLAUSE_BREAK_RE, search_window, max_chars)
+        if split_idx is None:
+            ws_matches = [m.start() for m in _WHITESPACE_RE.finditer(search_window) if 0 < m.start() <= max_chars]
+            if ws_matches:
+                split_idx = ws_matches[-1]
+        if split_idx is None or split_idx <= 0:
+            split_idx = max_chars
+
+        chunk = remaining[:split_idx].strip()
+        if chunk and any(c.isalnum() for c in chunk):
+            chunks.append(chunk)
+        remaining = remaining[split_idx:].lstrip()
+
+    return chunks

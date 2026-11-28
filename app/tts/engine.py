@@ -57,9 +57,19 @@ def _prune_cache_if_needed():
         logger.debug(f"Lỗi khi dọn dẹp cache TTS: {e}")
 
 
+def compute_gtts_timeout(text_length: int) -> float:
+    """Tính timeout cho gTTS tỷ lệ theo độ dài văn bản (tối thiểu 15s, tối đa 90s)."""
+    return max(15.0, min(90.0, text_length * 0.08))
+
+
+def compute_edge_timeout(text_length: int) -> float:
+    """Tính timeout cho Edge-TTS tỷ lệ theo độ dài văn bản (tối thiểu 8s, tối đa 60s)."""
+    return max(8.0, min(60.0, text_length * 0.05))
+
+
 def _generate_gtts_sync(text: str, lang: str) -> bytes | None:
     """Hàm đồng bộ gọi gTTS (Google Dịch) làm bộ đọc dự phòng."""
-    deadline = time.monotonic() + 15.0
+    deadline = time.monotonic() + compute_gtts_timeout(len(text))
     try:
         tts = gTTS(text=text, lang=lang, slow=False, timeout=(4.0, 8.0))
         with BytesIO() as audio:
@@ -87,7 +97,7 @@ async def _generate_tts_file(text: str, file_path: str) -> bool:
                     voice=Config.EDGE_VOICE,
                     rate=Config.EDGE_RATE,
                 )
-                edge_timeout = max(5.0, len(text) * 0.02)
+                edge_timeout = compute_edge_timeout(len(text))
                 await asyncio.wait_for(communicate.save(file_path), timeout=edge_timeout)
                 if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
                     _edge_tts_failure_count = 0
@@ -114,9 +124,9 @@ async def _generate_tts_file(text: str, file_path: str) -> bool:
     return True
 
 
-async def create_tts_audio(text: str) -> tuple[str | None, bool]:
+async def create_tts_audio(text: str, *, already_cleaned: bool = False) -> tuple[str | None, bool]:
     """Chuyển văn bản thành file mp3; trả về (đường_dẫn_file, is_cached)."""
-    cleaned = clean_text_for_tts(text)
+    cleaned = text.strip() if already_cleaned else clean_text_for_tts(text)
     if not cleaned:
         return None, False
 

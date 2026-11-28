@@ -17,7 +17,7 @@ from app import session as voice_session
 from app.config import Config
 from app.music import player as music_player
 from app.music.audio import SmartMusicAudioSource
-from app.music.views import QueueEditor
+from app.music.views import MusicControlView, QueueEditor, build_player_embed
 from app.session import GuildVoiceSession, VoiceManager
 from app.tts import engine as tts_engine
 from app.voice.connection import GuildVoiceConnection, ManagedVoiceClient
@@ -57,6 +57,14 @@ class FakeVoiceClient:
 
     def is_paused(self):
         return self.paused
+
+    def pause(self):
+        if self.source is not None:
+            self.paused = True
+
+    def resume(self):
+        if self.source is not None:
+            self.paused = False
 
     def play(self, source, *, after):
         self.play_calls += 1
@@ -1062,4 +1070,604 @@ class VoiceRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state._context_labels()[2], "N/A")
         finally:
             state._socket_reader.stop()
+
+    async def test_pause_and_skip_during_tts_do_not_freeze_or_cut_tts(self):
+        self.gateway_ready.set()
+        session = GuildVoiceSession(self.guild, self.gateway_ready)
+        session.autoplay = False
+        first = {"id": "one", "title": "One", "stream_url": "one", "duration": 180, "fetched_at": time.time()}
+        second = {"id": "two", "title": "Two", "stream_url": "two", "duration": 180, "fetched_at": time.time()}
+        session.music_queue.extend((first, second))
+        voice = await session.connection.ensure(self.channel)
+        tts_frame = b"\x22\x11" * 1920
+
+        class TwoFrameTTS:
+            def __init__(self):
+                self.frames = iter([tts_frame, tts_frame])
+
+            def read(self):
+                return next(self.frames, b"")
+
+            def cleanup(self):
+                pass
+
+        try:
+            with patch.object(discord, "FFmpegPCMAudio", FakeAudio):
+                session._start_music_playback()
+                await eventually(voice.is_playing)
+                source = voice.source
+                self.assertTrue(source.begin_tts_hold())
+                session._tts_idle.clear()
+                self.assertTrue(await source.inject_tts_stream(TwoFrameTTS(), lambda: None))
+
+                # Bấm Pause giữa lúc TTS đang đọc -> KHÔNG gọi vc.pause(), vẫn đánh dấu is_music_paused=True
+                self.assertTrue(session.set_music_paused(True))
+                self.assertTrue(session.is_music_paused)
+                self.assertFalse(voice.is_paused())
+                self.assertEqual(source.read(), tts_frame)
+
+                # Bấm Skip giữa lúc TTS đang đọc -> KHÔNG gọi vc.stop(), câu TTS đọc tiếp khung thứ 2
+                session.skip_current_music()
+                self.assertIs(voice.source, source)
+                self.assertEqual(source.read(), tts_frame)
+
+                # Kết thúc TTS -> source trả b"", giả lập AudioPlayer gọi voice.stop() -> sang bài 2
+                source.end_tts_hold()
+                session._tts_idle.set()
+                self.assertEqual(source.read(), b"")
+                voice.stop()
+                await eventually(lambda: session.current_music is second and voice.is_playing())
+        finally:
+            session._tts_idle.set()
+            await session.close()
+
+    async def test_music_playback_waits_for_standalone_tts_before_playing(self):
+        self.gateway_ready.set()
+        session = GuildVoiceSession(self.guild, self.gateway_ready)
+        session.autoplay = False
+        song = {"id": "one", "title": "One", "stream_url": "one", "duration": 60, "fetched_at": time.time()}
+        session.music_queue.append(song)
+        voice = await session.connection.ensure(self.channel)
+        tts_source = FakeAudio("tts.mp3")
+        voice.play(tts_source, after=lambda err: None)
+        session._tts_idle.clear()
+        try:
+            with patch.object(discord, "FFmpegPCMAudio", FakeAudio):
+                session._start_music_playback()
+                await asyncio.sleep(0.05)
+                # Chưa được cắt ngang TTS đang phát độc lập
+                self.assertIs(voice.source, tts_source)
+
+                voice.stop()
+                session._tts_idle.set()
+                await eventually(lambda: voice.is_playing() and isinstance(voice.source, SmartMusicAudioSource))
+        finally:
+            session._tts_idle.set()
+            await session.close()
+
+    async def test_premature_eof_after_long_tts_hold_refreshes_stream_at_resume_position(self):
+        self.gateway_ready.set()
+        session = GuildVoiceSession(self.guild, self.gateway_ready)
+        session.autoplay = False
+        first = {"id": "one", "title": "One", "stream_url": "old", "duration": 240, "fetched_at": time.time()}
+        second = {"id": "two", "title": "Two", "stream_url": "two", "duration": 180, "fetched_at": time.time()}
+        session.music_queue.extend((first, second))
+        voice = await session.connection.ensure(self.channel)
+        fresh = {"stream_url": "refreshed", "fetched_at": time.time()}
+        try:
+            with patch.object(discord, "FFmpegPCMAudio", FakeAudio), patch.object(
+                music_player, "extract_youtube_info", new_callable=AsyncMock, return_value=fresh
+            ) as extract:
+                session._start_music_playback()
+                await eventually(voice.is_playing)
+                self.assertTrue(await asyncio.to_thread(voice.source._music_source.wait_until_ready, 1.0))
+                for _ in range(10):
+                    voice.source.read()
+                # Giả lập từng có TTS chen vào và sau đó stream YouTube đóng EOF sạch (error=None) ở 0.20s / 240s
+                voice.source.begin_tts_hold()
+                voice.source.end_tts_hold()
+                voice.stop(None)
+
+                await eventually(lambda: voice.is_playing() and first["stream_url"] == "refreshed")
+                self.assertIs(session.current_music, first)
+                self.assertEqual(session.music_queue, [second])
+                self.assertTrue(voice.source._music_source.original.options["before_options"].startswith("-ss 0.200 "))
+                extract.assert_awaited_once()
+        finally:
+            await session.close()
+
+    async def test_stop_and_views_pause_sync_during_tts_without_cutting_tts_or_triggering_autoplay(self):
+        self.gateway_ready.set()
+        session = GuildVoiceSession(self.guild, self.gateway_ready)
+        session.autoplay = True
+        first = {"id": "one", "title": "One", "stream_url": "one", "duration": 180, "fetched_at": time.time()}
+        second = {"id": "two", "title": "Two", "stream_url": "two", "duration": 180, "fetched_at": time.time()}
+        session.music_queue.extend((first, second))
+        voice = await session.connection.ensure(self.channel)
+        tts_frame = b"\x22\x11" * 1920
+
+        class TwoFrameTTS:
+            def __init__(self):
+                self.frames = iter([tts_frame, tts_frame])
+
+            def read(self):
+                return next(self.frames, b"")
+
+            def cleanup(self):
+                pass
+
+        try:
+            with patch.object(discord, "FFmpegPCMAudio", FakeAudio), patch.object(
+                music_player, "extract_related_song", new_callable=AsyncMock
+            ) as related:
+                session._start_music_playback()
+                await eventually(voice.is_playing)
+                source = voice.source
+
+                # Khi không có TTS: pause gọi vc.pause() để tiết kiệm CPU, views đồng bộ theo session.is_music_paused
+                self.assertTrue(session.set_music_paused(True))
+                self.assertTrue(voice.is_paused())
+                self.assertIn("⏸️", build_player_embed(session).description)
+                view = MusicControlView(session)
+                pause_btn = next(c for c in view.children if getattr(c, "custom_id", None) == "btn_pause")
+                self.assertEqual(str(pause_btn.emoji), "▶️")
+
+                self.assertTrue(session.set_music_paused(False))
+                self.assertFalse(voice.is_paused())
+                self.assertIn("▶️", build_player_embed(session).description)
+
+                # Khi có TTS: bấm nút Pause trên View không đóng băng TTS; bấm Stop không cắt TTS và không chạy autoplay
+                self.assertTrue(source.begin_tts_hold())
+                session._tts_idle.clear()
+                self.assertTrue(await source.inject_tts_stream(TwoFrameTTS(), lambda: None))
+
+                interaction = SimpleNamespace(
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                )
+                await view.pause_resume.callback(interaction)
+                self.assertTrue(session.is_music_paused)
+                self.assertFalse(voice.is_paused())
+                self.assertIn("⏸️", build_player_embed(session).description)
+                self.assertEqual(source.read(), tts_frame)
+
+                session.stop_music_playback()
+                self.assertEqual(session.music_queue, [])
+                self.assertFalse(session.is_music_paused)
+                self.assertIs(voice.source, source)
+                self.assertEqual(source.read(), tts_frame)
+
+                source.end_tts_hold()
+                session._tts_idle.set()
+                self.assertEqual(source.read(), b"")
+                voice.stop()
+                await eventually(lambda: not session.is_playing_music and session.current_music is None)
+                related.assert_not_awaited()
+        finally:
+            session._tts_idle.set()
+            await session.close()
+
+    async def test_tts_works_while_music_is_paused_and_restores_pause_without_clearing_queue(self):
+        self.gateway_ready.set()
+        session = GuildVoiceSession(self.guild, self.gateway_ready)
+        session.autoplay = False
+        session.tts_while_music = False  # Kể cả khi tắt nút 🗣️, lúc nhạc đang tạm dừng vẫn phải đọc được
+        song1 = {"id": "one", "title": "One", "stream_url": "one", "duration": 180, "fetched_at": time.time()}
+        song2 = {"id": "two", "title": "Two", "stream_url": "two", "duration": 180, "fetched_at": time.time()}
+        session.music_queue.extend((song1, song2))
+        voice = await session.connection.ensure(self.channel)
+        author = SimpleNamespace(id=10, voice=SimpleNamespace(channel=self.channel))
+        tts_frame = b"\x33\x44" * 1920
+        played_frames = []
+
+        class FakeTTSAudio:
+            def __init__(self, path, **options):
+                self.path = path
+                self.frames = iter([tts_frame, tts_frame])
+
+            def read(self):
+                return next(self.frames, b"")
+
+            def cleanup(self):
+                pass
+
+        def make_audio(source_path, **options):
+            if source_path == "tts.mp3":
+                return FakeTTSAudio(source_path, **options)
+            return FakeAudio(source_path, **options)
+
+        try:
+            with (
+                patch.object(voice_session.discord, "VoiceChannel", FakeVoiceChannel),
+                patch.object(discord, "FFmpegPCMAudio", side_effect=make_audio),
+                patch.object(voice_session, "create_tts_audio", new_callable=AsyncMock, return_value=("tts.mp3", True)),
+            ):
+                session._start_music_playback()
+                await eventually(voice.is_playing)
+                self.assertTrue(session.set_music_paused(True))
+                self.assertTrue(voice.is_paused())
+                pos_paused = voice.source.current_seconds
+
+                await session.enqueue_message("Xin chào khi nhạc đang dừng", author)
+                await eventually(lambda: not voice.is_paused())
+                # Khi đang đọc TTS lúc nhạc tạm dừng: chỉ phát TTS, không lọt khung nhạc, không tăng vị trí nhạc
+                played_frames.append(voice.source.read())
+                played_frames.append(voice.source.read())
+                voice.source.read()  # Kết thúc TTS
+
+                await eventually(lambda: not session._tts_busy and voice.is_paused())
+                self.assertEqual(played_frames, [tts_frame, tts_frame])
+                self.assertAlmostEqual(voice.source.current_seconds, pos_paused)
+                self.assertTrue(session.is_music_paused)
+                self.assertEqual(session.music_queue, [song2])
+        finally:
+            await session.close()
+
+    async def test_tts_from_other_voice_room_is_ignored_while_room_a_plays_music(self):
+        self.gateway_ready.set()
+        session = GuildVoiceSession(self.guild, self.gateway_ready)
+        session.autoplay = False
+        song = {"id": "one", "title": "One", "stream_url": "one", "duration": 180, "fetched_at": time.time()}
+        session.music_queue.append(song)
+        voice = await session.connection.ensure(self.channel)
+        voice.move_to = AsyncMock()
+
+        room_b = FakeVoiceChannel(self.guild)
+        room_b.id = 2
+        room_b.name = "room-b"
+        author_b = SimpleNamespace(id=20, voice=SimpleNamespace(channel=room_b))
+        try:
+            with (
+                patch.object(voice_session.discord, "VoiceChannel", FakeVoiceChannel),
+                patch.object(discord, "FFmpegPCMAudio", FakeAudio),
+                patch.object(voice_session, "create_tts_audio", new_callable=AsyncMock) as gen_tts,
+            ):
+                session._start_music_playback()
+                await eventually(voice.is_playing)
+                await session.enqueue_message("Tin từ phòng khác", author_b)
+                await eventually(lambda: session.queue.empty() and not session._tts_busy)
+                voice.move_to.assert_not_awaited()
+                gen_tts.assert_not_awaited()
+                self.assertFalse(voice.source.had_tts_interrupt)
+        finally:
+            await session.close()
+
+    async def test_long_text_chunks_prefetch_and_keep_music_held_without_expiring_mid_message(self):
+        self.gateway_ready.set()
+        session = GuildVoiceSession(self.guild, self.gateway_ready)
+        session.autoplay = False
+        song = {"id": "one", "title": "One", "stream_url": "one", "duration": 240, "fetched_at": time.time()}
+        session.music_queue.append(song)
+        voice = await session.connection.ensure(self.channel)
+        author = SimpleNamespace(id=30, voice=SimpleNamespace(channel=self.channel))
+
+        long_text = " ".join(f"Câu dài số {i} cần được đọc trọn vẹn từ đầu tới cuối." for i in range(1, 14))
+        generated_chunks = []
+        played_paths = []
+        cleaned_paths = []
+        clock_offset = 0.0
+        real_monotonic = time.monotonic
+
+        async def fake_create(chunk_text, *, already_cleaned=False):
+            idx = len(generated_chunks) + 1
+            generated_chunks.append((chunk_text, already_cleaned))
+            return f"chunk_{idx}.mp3", False
+
+        async def fake_play_tts(vc, audio_path, timeout):
+            nonlocal clock_offset
+            played_paths.append(audio_path)
+            self.assertTrue(voice.source.is_tts_active)
+            # Giả lập mỗi đoạn mất 20 giây -> tổng vượt xa TTS_MAX_AGE = 45s nhưng vẫn đọc hết!
+            clock_offset += 20.0
+            await asyncio.sleep(0)
+
+        try:
+            with (
+                patch.object(voice_session.discord, "VoiceChannel", FakeVoiceChannel),
+                patch.object(discord, "FFmpegPCMAudio", FakeAudio),
+                patch.object(voice_session, "create_tts_audio", side_effect=fake_create),
+                patch.object(voice_session, "cleanup_audio_file", side_effect=lambda p, c=False: cleaned_paths.append(p)),
+                patch.object(session, "_play_tts_audio", side_effect=fake_play_tts),
+                patch.object(voice_session, "time", SimpleNamespace(monotonic=lambda: real_monotonic() + clock_offset)),
+            ):
+                session._start_music_playback()
+                await eventually(voice.is_playing)
+
+                await session.enqueue_message(long_text, author)
+                await eventually(lambda: session.queue.empty() and not session._tts_busy)
+
+                self.assertGreaterEqual(len(generated_chunks), 3)
+                self.assertTrue(all(flag for _, flag in generated_chunks))
+                self.assertEqual(len(played_paths), len(generated_chunks))
+                self.assertEqual(cleaned_paths, played_paths)
+                self.assertFalse(voice.source.is_tts_active)
+        finally:
+            await session.close()
+
+    async def test_consecutive_tts_messages_keep_music_held_and_failed_chunk_cleans_prefetch(self):
+        self.gateway_ready.set()
+        session = GuildVoiceSession(self.guild, self.gateway_ready)
+        session.autoplay = False
+        song = {"id": "one", "title": "One", "stream_url": "one", "duration": 240, "fetched_at": time.time()}
+        session.music_queue.append(song)
+        voice = await session.connection.ensure(self.channel)
+        author = SimpleNamespace(id=31, voice=SimpleNamespace(channel=self.channel))
+
+        hold_released_between_messages = []
+        cleaned_paths = []
+        call_idx = 0
+
+        async def fake_create(chunk_text, *, already_cleaned=False):
+            nonlocal call_idx
+            call_idx += 1
+            if call_idx == 2:
+                return None, False  # Đoạn 2 lỗi tạo giọng -> vẫn phải tiếp tục và nhả hold sạch
+            return f"tmp_{call_idx}.mp3", False
+
+        async def fake_play_tts(vc, audio_path, timeout):
+            hold_released_between_messages.append(voice.source.is_tts_active)
+            await asyncio.sleep(0)
+
+        try:
+            with (
+                patch.object(voice_session.discord, "VoiceChannel", FakeVoiceChannel),
+                patch.object(discord, "FFmpegPCMAudio", FakeAudio),
+                patch.object(voice_session, "create_tts_audio", side_effect=fake_create),
+                patch.object(voice_session, "cleanup_audio_file", side_effect=lambda p, c=False: cleaned_paths.append(p)),
+                patch.object(session, "_play_tts_audio", side_effect=fake_play_tts),
+            ):
+                session._start_music_playback()
+                await eventually(voice.is_playing)
+                original_end_hold = voice.source.end_tts_hold
+                end_hold_calls = 0
+
+                def count_end_hold():
+                    nonlocal end_hold_calls
+                    end_hold_calls += 1
+                    return original_end_hold()
+
+                voice.source.end_tts_hold = count_end_hold
+
+                await session.enqueue_message("Tin một", author)
+                await session.enqueue_message("Tin hai lỗi", author)
+                await session.enqueue_message("Tin ba", author)
+                await eventually(lambda: session.queue.empty() and not session._tts_busy)
+
+                self.assertEqual(hold_released_between_messages, [True, True])
+                self.assertEqual(end_hold_calls, 1)  # Chỉ nhả nhạc 1 lần duy nhất sau cả chuỗi 3 tin
+                self.assertEqual(cleaned_paths, ["tmp_1.mp3", "tmp_3.mp3"])
+                self.assertFalse(voice.source.is_tts_active)
+        finally:
+            await session.close()
+
+    async def test_cancelling_long_text_mid_playback_cleans_prefetched_temp_file_and_releases_hold(self):
+        self.gateway_ready.set()
+        session = GuildVoiceSession(self.guild, self.gateway_ready)
+        session.autoplay = False
+        song = {"id": "one", "title": "One", "stream_url": "one", "duration": 240, "fetched_at": time.time()}
+        session.music_queue.append(song)
+        voice = await session.connection.ensure(self.channel)
+        author = SimpleNamespace(id=32, voice=SimpleNamespace(channel=self.channel))
+
+        long_text = " ".join(f"Đoạn thử hủy số {i} đủ dài để tách thành nhiều đoạn nhỏ." for i in range(1, 10))
+        chunk2_ready = asyncio.Event()
+        playing_chunk1 = asyncio.Event()
+        cleaned_paths = []
+        created_count = 0
+
+        async def fake_create(chunk_text, *, already_cleaned=False):
+            nonlocal created_count
+            created_count += 1
+            path = f"prefetch_{created_count}.mp3"
+            if created_count == 2:
+                chunk2_ready.set()
+            return path, False
+
+        async def fake_play_tts(vc, audio_path, timeout):
+            playing_chunk1.set()
+            await asyncio.Future()  # Giữ đang phát đoạn 1 để test hủy giữa chừng
+
+        try:
+            with (
+                patch.object(voice_session.discord, "VoiceChannel", FakeVoiceChannel),
+                patch.object(discord, "FFmpegPCMAudio", FakeAudio),
+                patch.object(voice_session, "create_tts_audio", side_effect=fake_create),
+                patch.object(voice_session, "cleanup_audio_file", side_effect=lambda p, c=False: cleaned_paths.append(p)),
+                patch.object(session, "_play_tts_audio", side_effect=fake_play_tts),
+            ):
+                session._start_music_playback()
+                await eventually(voice.is_playing)
+
+                await session.enqueue_message(long_text, author)
+                await asyncio.wait_for(playing_chunk1.wait(), timeout=2.0)
+                await asyncio.wait_for(chunk2_ready.wait(), timeout=2.0)
+                await asyncio.sleep(0)
+                self.assertTrue(voice.source.is_tts_active)
+
+                session.worker_task.cancel()
+                await asyncio.gather(session.worker_task, return_exceptions=True)
+
+                self.assertIn("prefetch_1.mp3", cleaned_paths)
+                self.assertIn("prefetch_2.mp3", cleaned_paths)
+                self.assertFalse(voice.source.is_tts_active)
+        finally:
+            await session.close()
+
+    async def test_tts_falls_back_to_standalone_play_when_music_source_already_ended(self):
+        self.gateway_ready.set()
+        session = GuildVoiceSession(self.guild, self.gateway_ready)
+        voice = await session.connection.ensure(self.channel)
+        tts_frame = b"\x44\x55" * 1920
+        created_tts = []
+        music_after = asyncio.Event()
+
+        class ShortEOFMusic(FakeAudio):
+            def read(self):
+                return b""
+
+        class FakeTTSAudio:
+            def __init__(self, path, **options):
+                self.path = path
+                self.frames = iter([tts_frame])
+                self.closed = False
+                created_tts.append(self)
+
+            def read(self):
+                return next(self.frames, b"")
+
+            def cleanup(self):
+                self.closed = True
+
+        music = SmartMusicAudioSource(ShortEOFMusic("song"))
+        session.smart_source = music
+        voice.play(music, after=lambda err=None: music_after.set())
+        self.assertEqual(music.read(), b"")
+        self.assertTrue(music._ended)
+
+        try:
+            with patch.object(discord, "FFmpegPCMAudio", FakeTTSAudio):
+                play_task = asyncio.create_task(session._play_tts_audio(voice, "tts.mp3", 1.0))
+                await eventually(lambda: play_task.done() or (voice.source is not music and voice.source is not None))
+                self.assertFalse(play_task.done(), "TTS bị bỏ qua thay vì chuyển sang vc.play độc lập khi nhạc vừa EOF")
+                self.assertTrue(music_after.is_set())
+                self.assertEqual(voice.play_calls, 2)
+                self.assertFalse(voice.source.closed)
+                self.assertEqual(voice.source.read(), tts_frame)
+                voice.stop()
+                await asyncio.wait_for(play_task, timeout=1.0)
+            self.assertEqual(len(created_tts), 2)
+            self.assertTrue(all(tts.closed for tts in created_tts))
+        finally:
+            await session.close()
+
+    async def test_tts_falls_back_to_standalone_play_when_music_source_already_stopped(self):
+        self.gateway_ready.set()
+        session = GuildVoiceSession(self.guild, self.gateway_ready)
+        voice = await session.connection.ensure(self.channel)
+        tts_frame = b"\x66\x77" * 1920
+        created_tts = []
+        music_after = asyncio.Event()
+
+        class FakeTTSAudio:
+            def __init__(self, path, **options):
+                self.path = path
+                self.frames = iter([tts_frame])
+                self.closed = False
+                created_tts.append(self)
+
+            def read(self):
+                return next(self.frames, b"")
+
+            def cleanup(self):
+                self.closed = True
+
+        music = SmartMusicAudioSource(FakeAudio("song"))
+        session.smart_source = music
+        voice.play(music, after=lambda err=None: music_after.set())
+        voice.pause()
+        self.assertFalse(music.stop_music_only())
+        self.assertTrue(music._music_stopped)
+
+        try:
+            with patch.object(discord, "FFmpegPCMAudio", FakeTTSAudio):
+                play_task = asyncio.create_task(session._play_tts_audio(voice, "tts.mp3", 1.0))
+                await eventually(lambda: play_task.done() or (voice.source is not music and voice.source is not None))
+                self.assertFalse(play_task.done(), "TTS bị bỏ qua thay vì chuyển sang vc.play độc lập sau /stop")
+                self.assertTrue(music_after.is_set())
+                self.assertFalse(voice.is_paused())
+                self.assertEqual(voice.play_calls, 2)
+                self.assertFalse(voice.source.closed)
+                self.assertEqual(voice.source.read(), tts_frame)
+                voice.stop()
+                await asyncio.wait_for(play_task, timeout=1.0)
+            self.assertEqual(len(created_tts), 2)
+            self.assertTrue(all(tts.closed for tts in created_tts))
+        finally:
+            await session.close()
+
+    async def test_release_tts_hold_restores_pause_during_transient_ws_recovery(self):
+        self.gateway_ready.set()
+        session = GuildVoiceSession(self.guild, self.gateway_ready)
+        session.autoplay = False
+        session.music_queue.append(
+            {"id": "one", "title": "One", "stream_url": "one", "duration": 180, "fetched_at": time.time()}
+        )
+        voice = await session.connection.ensure(self.channel)
+        author = SimpleNamespace(id=11, voice=SimpleNamespace(channel=self.channel))
+        tts_frame = b"\x33\x44" * 1920
+
+        class FakeTTSAudio:
+            def __init__(self, path, **options):
+                self.frames = iter([tts_frame, tts_frame])
+
+            def read(self):
+                return next(self.frames, b"")
+
+            def cleanup(self):
+                pass
+
+        def make_audio(source_path, **options):
+            if source_path == "tts.mp3":
+                return FakeTTSAudio(source_path, **options)
+            return FakeAudio(source_path, **options)
+
+        try:
+            with (
+                patch.object(voice_session.discord, "VoiceChannel", FakeVoiceChannel),
+                patch.object(discord, "FFmpegPCMAudio", side_effect=make_audio),
+                patch.object(voice_session, "create_tts_audio", new_callable=AsyncMock, return_value=("tts.mp3", True)),
+            ):
+                session._start_music_playback()
+                await eventually(voice.is_playing)
+                self.assertTrue(session.set_music_paused(True))
+                self.assertTrue(voice.is_paused())
+
+                await session.enqueue_message("Tin nhắn giữa lúc rớt Voice WS", author)
+                await eventually(lambda: not voice.is_paused())
+
+                # Mô phỏng Voice WS đang phục hồi ngầm (connected_client() trả None) trước khi TTS đọc xong
+                voice.connected = False
+                self.assertIsNone(session.connection.connected_client())
+                self.assertIs(self.guild.voice_client, voice)
+
+                self.assertEqual(voice.source.read(), tts_frame)
+                self.assertEqual(voice.source.read(), tts_frame)
+                voice.source.read()
+
+                await eventually(lambda: not session._tts_busy)
+                self.assertTrue(voice.is_paused())
+                self.assertTrue(session.is_music_paused)
+        finally:
+            voice.connected = True
+            await session.close()
+
+    async def test_prepare_next_stream_bails_out_when_paused_or_tts_active(self):
+        self.gateway_ready.set()
+        session = GuildVoiceSession(self.guild, self.gateway_ready)
+        session.autoplay = False
+        current = {"id": "one", "title": "One", "stream_url": "one", "duration": 60, "fetched_at": time.time()}
+        upcoming = {"id": "two", "title": "Two", "stream_url": "two", "duration": 60, "fetched_at": time.time()}
+        session.music_queue.append(upcoming)
+        source = SmartMusicAudioSource(FakeAudio("one"), song=current)
+        session.smart_source = source
+        try:
+            with patch.object(discord, "FFmpegPCMAudio", ShortAudio):
+                session._tts_idle.clear()
+                await session._prepare_next_stream(source, current, upcoming)
+                self.assertIsNone(source._next)
+
+                session._tts_idle.set()
+
+                def pause_while_buffering(url, **options):
+                    session._music_paused = True
+                    return ShortAudio(url, **options)
+
+                with patch.object(discord, "FFmpegPCMAudio", side_effect=pause_while_buffering):
+                    await session._prepare_next_stream(source, current, upcoming)
+                self.assertIsNone(source._next)
+        finally:
+            session._tts_idle.set()
+            session.smart_source = None
+            await asyncio.to_thread(source.cleanup)
+            await session.close()
+
 

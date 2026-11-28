@@ -11,8 +11,10 @@ from app.tts.engine import (
 from app.tts.normalizer import (
     MULTI_WORD_TEENCODE,
     SINGLE_WORD_TEENCODE,
+    TTS_CHUNK_MAX_CHARS,
     clean_text_for_tts,
     normalize_vietnamese_chat,
+    split_text_for_tts,
 )
 
 __all__ = [
@@ -21,9 +23,11 @@ __all__ = [
     "MAX_CACHE_FILES",
     "MULTI_WORD_TEENCODE",
     "SINGLE_WORD_TEENCODE",
+    "TTS_CHUNK_MAX_CHARS",
     "_generate_tts_file",
     "clean_text_for_tts",
     "cleanup_audio_file",
     "create_tts_audio",
     "normalize_vietnamese_chat",
+    "split_text_for_tts",
 ]

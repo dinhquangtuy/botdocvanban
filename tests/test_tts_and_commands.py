@@ -1,5 +1,6 @@
 import asyncio
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,6 +57,38 @@ class FoundationModulesTests(unittest.TestCase):
         seek_opts = build_ffmpeg_options(12.5)
         self.assertTrue(seek_opts["before_options"].startswith("-ss 12.500 "))
         self.assertIn("-reconnect_on_network_error 1", seek_opts["before_options"])
+
+    def test_split_text_for_tts_preserves_full_long_text_and_respects_boundaries(self):
+        from app.tts import TTS_CHUNK_MAX_CHARS, split_text_for_tts
+
+        self.assertEqual(TTS_CHUNK_MAX_CHARS, 200)
+        self.assertEqual(split_text_for_tts("   "), [])
+        self.assertEqual(split_text_for_tts("Xin chào mọi người."), ["Xin chào mọi người."])
+
+        long_text = " ".join(f"Câu thứ {i} có nội dung dài vừa phải để kiểm tra đọc hết đoạn." for i in range(1, 25))
+        chunks = split_text_for_tts(long_text, max_chars=200)
+        self.assertGreater(len(chunks), 5)
+        self.assertTrue(all(0 < len(c) <= 200 for c in chunks))
+        self.assertEqual(" ".join(chunks), long_text)
+
+        unbroken = "a" * 450
+        hard_chunks = split_text_for_tts(unbroken, max_chars=200)
+        self.assertEqual([len(c) for c in hard_chunks], [200, 200, 50])
+        self.assertEqual("".join(hard_chunks), unbroken)
+
+    def test_clean_text_for_tts_converts_newlines_to_sentence_breaks_and_skips_double_clean(self):
+        from app.tts import engine as tts_engine
+
+        with patch.object(Config, "ENABLE_TEENCODE_NORMALIZER", False), patch.object(Config, "MAX_MESSAGE_LENGTH", 0):
+            multiline = "Dòng một\nDòng hai.\n\nDòng ba!\nDòng bốn"
+            self.assertEqual(clean_text_for_tts(multiline), "Dòng một. Dòng hai. Dòng ba! Dòng bốn")
+
+        self.assertEqual(tts_engine.compute_gtts_timeout(100), 15.0)
+        self.assertAlmostEqual(tts_engine.compute_gtts_timeout(500), 40.0)
+        self.assertEqual(tts_engine.compute_gtts_timeout(2000), 90.0)
+        self.assertEqual(tts_engine.compute_edge_timeout(100), 8.0)
+        self.assertAlmostEqual(tts_engine.compute_edge_timeout(600), 30.0)
+        self.assertEqual(tts_engine.compute_edge_timeout(2000), 60.0)
 
 
 class SessionAndResponderTests(unittest.IsolatedAsyncioTestCase):
@@ -158,6 +191,31 @@ class SessionAndResponderTests(unittest.IsolatedAsyncioTestCase):
                 start_pb.assert_called_once()
         finally:
             await session.close()
+
+    async def test_create_tts_audio_already_cleaned_does_not_truncate_twice(self):
+        from app.tts import engine as tts_engine
+
+        captured = []
+
+        async def fake_gen(text, path):
+            captured.append(text)
+            Path(path).write_bytes(b"mp3")
+            return True
+
+        with (
+            tempfile.TemporaryDirectory() as tmp_cache_dir,
+            patch.object(tts_engine, "CACHE_DIR", tmp_cache_dir),
+            patch.object(Config, "MAX_MESSAGE_LENGTH", 10),
+            patch.object(tts_engine, "_generate_tts_file", side_effect=fake_gen),
+        ):
+            precleaned = clean_text_for_tts("Một câu dài hơn mười ký tự nhiều")
+            path, is_cached = await tts_engine.create_tts_audio(precleaned, already_cleaned=True)
+            try:
+                self.assertIsNotNone(path)
+                self.assertEqual(captured, [precleaned])
+                self.assertEqual(captured[0].count("và nội dung còn tiếp"), 1)
+            finally:
+                tts_engine.cleanup_audio_file(path, is_cached)
 
 
 class SlashAndPrefixCommandsTests(unittest.IsolatedAsyncioTestCase):
