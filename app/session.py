@@ -237,7 +237,7 @@ class GuildVoiceSession(MusicPlayerMixin):
 
     async def close(self):
         self._is_closing = True
-        self.stop_music_playback()
+        self.stop_music_playback(force=True)
         tasks = (
             self._monitor_task,
             self.worker_task,

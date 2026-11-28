@@ -24,6 +24,8 @@ from app.responder import CommandResponder, ensure_responder, resolve_member_voi
 PLAYBACK_STALL_TIMEOUT = 20.0
 SEEK_BUFFER_TIMEOUT = 5.0
 NEXT_TRACK_WINDOW = 8.0
+PREMATURE_EOF_MIN_DURATION = 15
+PREMATURE_EOF_MARGIN_SECONDS = 5.0
 
 
 class MusicPlayerMixin:
@@ -53,11 +55,41 @@ class MusicPlayerMixin:
         self.tts_while_music: bool = True
         self._skip_music = asyncio.Event()
         self._resume_seconds = 0.0
+        self._music_paused: bool = False
+        self._stop_music_requested: bool = False
+        self._tts_idle = asyncio.Event()
+        self._tts_idle.set()
 
     @property
     def is_playing_music(self) -> bool:
         task = self.music_task
         return task is not None and not task.done() and not task.cancelling()
+
+    @property
+    def is_music_paused(self) -> bool:
+        return self._music_paused
+
+    def _is_tts_active(self) -> bool:
+        return not self._tts_idle.is_set() or (
+            self.smart_source is not None and self.smart_source.is_tts_active
+        )
+
+    def set_music_paused(self, paused: bool) -> bool:
+        """Đồng bộ trạng thái tạm dừng nhạc mà không đóng băng TTS đang phát."""
+        target = bool(paused)
+        previous = self._music_paused
+        self._music_paused = target
+        source = self.smart_source
+        if source is not None:
+            source.set_music_paused(target)
+        vc = self.guild.voice_client
+        if vc is not None:
+            if target:
+                if not self._is_tts_active() and not vc.is_paused():
+                    vc.pause()
+            elif vc.is_paused():
+                vc.resume()
+        return previous != target
 
     def get_current_playback_seconds(self) -> float:
         if self._pending_seek_seconds is not None:
@@ -317,6 +349,8 @@ class MusicPlayerMixin:
         if (
             current is None
             or self.is_looping
+            or self.is_music_paused
+            or self._is_tts_active()
             or not self.music_queue
             or self._skip_music.is_set()
             or self._seeking_version is not None
@@ -440,6 +474,7 @@ class MusicPlayerMixin:
     def _start_music_playback(self):
         if self._is_closing or (self.music_task is not None and not self.music_task.done()):
             return
+        self._stop_music_requested = False
         self.music_task = asyncio.create_task(self._music_playback_loop())
         self.music_task.add_done_callback(self._music_playback_done)
 
@@ -456,21 +491,32 @@ class MusicPlayerMixin:
 
     def skip_current_music(self):
         self._skip_music.set()
+        self._music_paused = False
         self._discard_prefetch()
         vc = self.guild.voice_client
-        if self.smart_source is not None and vc is not None and vc.source is self.smart_source:
-            vc.stop()
+        source = self.smart_source
+        if source is not None and vc is not None and getattr(vc, "source", None) is source:
+            if not source.stop_music_only():
+                vc.stop()
 
-    def stop_music_playback(self):
+    def stop_music_playback(self, *, force: bool = False):
+        self._stop_music_requested = True
         self.music_queue.clear()
         self.is_looping = False
+        self._music_paused = False
         self.skip_current_music()
-        if self.music_task is not None and not self.music_task.done() and not self.music_task.cancelling():
+        if (
+            (force or not self._is_tts_active())
+            and self.music_task is not None
+            and not self.music_task.done()
+            and not self.music_task.cancelling()
+        ):
             self.music_task.cancel()
 
     def _set_current_song(self, song: dict):
         self.current_music = song
         self._resume_seconds = 0.0
+        self._music_paused = False
         song_id = song.get("id")
         if song_id:
             if len(self.played_history_ids) >= 50:
@@ -501,9 +547,12 @@ class MusicPlayerMixin:
 
     async def _music_playback_loop(self):
         loop_current = False
+        self._stop_music_requested = False
         try:
             while not self._is_closing:
                 self._skip_music.clear()
+                if self._stop_music_requested:
+                    break
                 if loop_current and self.is_looping:
                     song = self.current_music
                 elif self.music_queue:
@@ -511,6 +560,8 @@ class MusicPlayerMixin:
                 elif self.autoplay and self.current_music:
                     channel = self.current_music.get("channel")
                     song = await extract_related_song(self.current_music, self.played_history_ids)
+                    if self._stop_music_requested or self._is_closing:
+                        break
                     if self.music_queue:
                         song = self.music_queue.pop(0)
                     elif song and song.get("stream_url"):
@@ -524,7 +575,7 @@ class MusicPlayerMixin:
 
                 try:
                     completed = await self._play_song(song)
-                    loop_current = completed and not self._skip_music.is_set()
+                    loop_current = completed and not self._skip_music.is_set() and not self._stop_music_requested
                 finally:
                     pending_seek = self._pending_seek_task
                     self._cancel_pending_seek()
@@ -535,11 +586,13 @@ class MusicPlayerMixin:
             self.current_music = None
             self._resume_seconds = 0.0
             self.is_looping = False
+            self._music_paused = False
+            self._stop_music_requested = False
             self.request_player_update()
             logger.info("[%s] Đã kết thúc phát nhạc.", self.guild.name)
 
     async def _wait_for_music_voice(self) -> discord.VoiceClient | None:
-        while not self._skip_music.is_set():
+        while not self._skip_music.is_set() and not self._is_closing:
             vc = self.connection.connected_client()
             target = self.connection.requested_channel
             if vc is not None and (target is None or vc.channel.id == target.id):
@@ -556,9 +609,9 @@ class MusicPlayerMixin:
         return None
 
     async def _play_song(self, song: dict) -> bool:
-        paused = False
+        paused = self.is_music_paused
         refreshed_after_error = False
-        while not self._skip_music.is_set():
+        while not self._skip_music.is_set() and not self._is_closing:
             vc = await self._wait_for_music_voice()
             if vc is None:
                 return False
@@ -566,7 +619,7 @@ class MusicPlayerMixin:
             stream_url = song.get("stream_url")
             if not stream_url or time.time() - song.get("fetched_at", 0) > 900:
                 fresh = await extract_youtube_info(song.get("webpage_url") or song.get("title"))
-                if self._skip_music.is_set():
+                if self._skip_music.is_set() or self._is_closing:
                     return False
                 if self.connection.connected_client() is not vc:
                     continue
@@ -583,11 +636,11 @@ class MusicPlayerMixin:
                 song.update({key: value for key, value in fresh.items() if value})
                 stream_url = song["stream_url"]
 
-            paused, lost_voice, error = await self._play_music_stream(vc, stream_url, paused)
+            paused, lost_voice, error, had_tts_interrupt = await self._play_music_stream(vc, stream_url, paused)
             if self.current_music is not None and self.current_music is not song:
                 song = self.current_music
                 refreshed_after_error = False
-            if self._skip_music.is_set():
+            if self._skip_music.is_set() or self._is_closing:
                 return False
             if lost_voice or self.connection.connected_client() is not vc:
                 logger.info(
@@ -597,6 +650,22 @@ class MusicPlayerMixin:
                 )
                 continue
             if error is None:
+                duration = float(song.get("duration") or 0)
+                if (
+                    had_tts_interrupt
+                    and duration >= PREMATURE_EOF_MIN_DURATION
+                    and self._resume_seconds < duration - PREMATURE_EOF_MARGIN_SECONDS
+                    and not refreshed_after_error
+                ):
+                    logger.info(
+                        "[%s] Luồng nhạc kết thúc sớm ở %.1f/%.0fs sau khi đọc TTS, đang làm mới URL...",
+                        self.guild.name,
+                        self._resume_seconds,
+                        duration,
+                    )
+                    refreshed_after_error = True
+                    song["stream_url"] = None
+                    continue
                 return True
             logger.warning("[%s] Âm thanh bị gián đoạn ở %.1fs: %s", self.guild.name, self._resume_seconds, error)
             if refreshed_after_error:
@@ -605,12 +674,27 @@ class MusicPlayerMixin:
             song["stream_url"] = None
         return False
 
-    async def _play_music_stream(self, vc: discord.VoiceClient, stream_url: str, paused: bool):
+    async def _wait_for_tts_idle(self) -> bool:
+        """Chờ TTS phát xong trước khi thay nguồn âm thanh trên VoiceClient."""
+        while not self._tts_idle.is_set() and not self._skip_music.is_set() and not self._is_closing:
+            tts_wait = asyncio.create_task(self._tts_idle.wait())
+            skip_wait = asyncio.create_task(self._skip_music.wait())
+            try:
+                await asyncio.wait({tts_wait, skip_wait}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in (tts_wait, skip_wait):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(tts_wait, skip_wait, return_exceptions=True)
+        return self._tts_idle.is_set() and not self._skip_music.is_set() and not self._is_closing
+
+    async def _play_music_stream(self, vc: discord.VoiceClient, stream_url: str, paused: bool = False):
         loop = asyncio.get_running_loop()
         finished = asyncio.Event()
         error: Exception | None = None
         source = None
         lost_voice = False
+        had_tts_interrupt = False
 
         def on_finished(playback_error):
             def mark_finished():
@@ -626,6 +710,12 @@ class MusicPlayerMixin:
                 loop.call_soon_threadsafe(self._adopt_active_song, active_source)
 
         try:
+            if not await self._wait_for_tts_idle():
+                return self.is_music_paused, False, None, False
+            if self.connection.connected_client() is not vc:
+                return self.is_music_paused, True, None, False
+
+            paused = self.is_music_paused
             if vc.is_playing() or vc.is_paused():
                 vc.stop()
 
@@ -635,13 +725,14 @@ class MusicPlayerMixin:
                 song=self.current_music,
                 on_advance=on_advance,
             )
+            source.set_music_paused(paused)
             vc.play(source, after=on_finished)
             self.smart_source = source
-            if paused:
+            if paused and not self._is_tts_active():
                 vc.pause()
             self.request_player_update()
             self._trigger_prefetch()
-            if not paused:
+            if not paused and not self._is_tts_active():
                 self._maybe_prepare_next(source)
 
             paused, lost_voice = await self._watch_music_stream(vc, source, finished, paused)
@@ -649,6 +740,7 @@ class MusicPlayerMixin:
             error = exc
         finally:
             if source is not None:
+                had_tts_interrupt = source.had_tts_interrupt
                 self._adopt_active_song(source)
                 self._resume_seconds = source.current_seconds
                 if not finished.is_set() and vc.source is source:
@@ -657,27 +749,27 @@ class MusicPlayerMixin:
                 self.smart_source = None
                 await asyncio.to_thread(source.cleanup)
 
-        return paused, lost_voice, error
+        return paused, lost_voice, error, had_tts_interrupt
 
     async def _watch_music_stream(self, vc, source, finished, paused):
         last_active = time.monotonic()
-        while not finished.is_set() and not self._skip_music.is_set():
+        while not finished.is_set() and not self._is_closing and (not self._skip_music.is_set() or source.is_tts_active):
             try:
                 await asyncio.wait_for(finished.wait(), timeout=2.0)
             except asyncio.TimeoutError:
                 pass
-            if finished.is_set() or self._skip_music.is_set():
+            if finished.is_set() or self._is_closing or (self._skip_music.is_set() and not source.is_tts_active):
                 break
 
             now = time.monotonic()
             if self.connection.connected_client() is not vc:
                 if not self.connection.waiting_for_resume():
-                    return paused, True
+                    return self.is_music_paused, True
                 last_active = now
                 continue
 
-            paused = vc.is_paused()
-            if paused:
+            paused = self.is_music_paused
+            if paused or source.is_tts_active:
                 last_active = now
                 if self._next_attempt is not None:
                     self._discard_prefetch()
@@ -685,7 +777,7 @@ class MusicPlayerMixin:
                 raise TimeoutError("FFmpeg không cấp khung âm thanh mới")
             else:
                 self._maybe_prepare_next(source)
-        return paused, False
+        return self.is_music_paused, False
 
     async def seek_command(self, target, time_arg: str):
         """Lệnh /seek (!seek / !tua) <phút:giây> để tua nhanh bài hát."""
@@ -733,11 +825,9 @@ class MusicPlayerMixin:
             await responder.reply("⚠️ Hiện không có bài hát nào đang phát.", ephemeral=True)
             return
 
-        was_paused = vc.is_paused()
-        if not was_paused:
-            vc.pause()
+        changed = self.set_music_paused(True)
         await responder.reply("⏸️ Đã tạm dừng bài hát.", delete_after=5.0)
-        if not was_paused:
+        if changed:
             await self.refresh_player_ui()
 
     async def resume_music(self, target):
@@ -747,11 +837,9 @@ class MusicPlayerMixin:
             await responder.reply("⚠️ Hiện không có bài hát nào đang phát.", ephemeral=True)
             return
 
-        was_paused = vc.is_paused()
-        if was_paused:
-            vc.resume()
+        changed = self.set_music_paused(False)
         await responder.reply("▶️ Đã tiếp tục phát nhạc.", delete_after=5.0)
-        if was_paused:
+        if changed:
             await self.refresh_player_ui()
 
     async def set_volume(self, target, vol_str: str = ""):
